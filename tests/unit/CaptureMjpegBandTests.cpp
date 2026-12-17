@@ -2,50 +2,46 @@
 // A synthetic baseline frame, no capture card, private fixtures or encoders.
 #include "../../src/source/CaptureMjpegBands.h"
 #include "veyra/source/CaptureCompressedDecoder.h"
+#include "MjpegFixture.h"
+#include "veyra/source/CaptureDecodeTiming.h"
 #include "MjpegDetail.h"
 #include <cstring>
 #include <windows.h>
 #include <cstdio>
+#include <cmath>
 #include <vector>
 #include <stdexcept>
 
 using namespace veyra::source;
 namespace {
-using Bytes = std::vector<uint8_t>;
+using mjpeg_fixture::frame;
 void check(bool ok) {
     if (!ok)
         throw std::runtime_error("MJPEG band test failed");
 }
-Bytes frame() {
-    Bytes b{255, 216};
-    for (int i = 0; i < 2; ++i) {
-        b.insert(b.end(), {255, 219, 0, 67, uint8_t(i)});
-        b.insert(b.end(), 64, 8);
-    }
-    b.insert(b.end(), {255, 192, 0, 17, 8, 8, 112, 15, 0, 3, 1, 33, 0, 2, 17, 1, 3, 17, 1});
-    for (int c = 0; c < 2; ++c) {
-        // DC codes 0 = zero, 10 = four magnitude bits. AC code 0 = EOB.
-        b.insert(b.end(), {255, 196, 0, 21, uint8_t(c), 1, 1});
-        b.insert(b.end(), 14, 0);
-        b.insert(b.end(), {0, 4});
-        b.insert(b.end(), {255, 196, 0, 20, uint8_t(16 + c), 1});
-        b.insert(b.end(), 15, 0);
-        b.push_back(0);
-    }
-    b.insert(b.end(), {255, 221, 0, 4, 0, 1, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0});
-    for (unsigned m = 0; m < 64800; ++m) {
-        if (m)
-            b.insert(b.end(), {255, uint8_t(208 + (m - 1) % 8)});
-        // Alternating luma per MCU row checks row ordering and DC prediction.
-        if ((m / 240) % 2)
-            b.insert(b.end(), {0xa0, 7});
-        else
-            b.push_back(0);
-    }
-    b.insert(b.end(), {255, 217});
-    return b;
-}
 void run() {
+    using namespace std::chrono;
+    CaptureDecodeWindow window;
+    const steady_clock::time_point start{};
+    check(window.read(start).samples == 0);
+    for (int i = 1; i <= 20; ++i)
+        window.add(microseconds(i * 100), MjpegDecoderMode::Gpu, start + milliseconds(i));
+    auto stats = window.read(start + milliseconds(25));
+    check(stats.samples == 20 && std::abs(stats.meanMs - 1.05) < 1e-6 && stats.p95Ms == 1.9);
+    check(stats.backend == MjpegDecoderMode::Gpu);
+    window.add(milliseconds(2), MjpegDecoderMode::CpuFast, start + milliseconds(30));
+    stats = window.read(start + milliseconds(31));
+    check(stats.backend == MjpegDecoderMode::CpuFast && stats.samples == 1 && stats.meanMs == 2 && stats.p95Ms == 2);
+    check(stats.fresh(start + milliseconds(1029)) && !stats.fresh(start + milliseconds(1030)));
+    window.add(milliseconds(1), MjpegDecoderMode::Gpu, start + milliseconds(32));
+    stats = window.read(start + milliseconds(33));
+    check(stats.backend == MjpegDecoderMode::Gpu && stats.samples == 21 && stats.p95Ms == 1.9);
+    check(window.read(start + milliseconds(1020)).samples == 1);
+    check(window.read(start + milliseconds(1032)).samples == 0);
+    for (int i = 0; i < 300; ++i)
+        window.add(milliseconds(3), MjpegDecoderMode::Stock, start + milliseconds(1500 + i * 4));
+    stats = window.read(start + milliseconds(2700));
+    check(stats.samples == 249 && stats.p95Ms == 3 && stats.backend == MjpegDecoderMode::Stock);
     // Compare both accelerated output and same-packet fallback to a separate
     // whole-frame decoder. The fallback image differs from its predecessor.
     SetEnvironmentVariableW(L"VEYRA_MJPEG_BANDS", nullptr);
@@ -97,9 +93,12 @@ void run() {
         check(!bands->decode(jpeg.data(), jpeg.size() - 2, 95));
     }
     for (auto format : {AV_PIX_FMT_NV12, AV_PIX_FMT_YUYV422}) {
-        SetEnvironmentVariableW(L"VEYRA_MJPEG_BANDS", L"1");
+        const bool packed = format == AV_PIX_FMT_YUYV422;
+        SetEnvironmentVariableW(L"VEYRA_MJPEG_BANDS", packed ? nullptr : L"1");
         CaptureCompressedDecoder d;
-        check(d.open(CaptureCodec::Mjpeg, 3840, 2160, nullptr, 0, nullptr, nullptr));
+        check(d.open(CaptureCodec::Mjpeg, 3840, 2160, nullptr, 0, nullptr, nullptr,
+                     CaptureCompressedDecoder::HardwareMode::Default,
+                     packed ? MjpegDecoderMode::CpuFast : MjpegDecoderMode::Legacy));
         AVFrame* dst = av_frame_alloc();
         check(dst != nullptr);
         dst->format = format;
